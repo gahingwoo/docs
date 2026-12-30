@@ -1,0 +1,82 @@
+name: Site check (no deploy)
+on:
+  push:
+    branches: [rock5-windows-uefi-build]
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - name: hooks on the changed files
+        run: |
+          git remote add up https://github.com/radxa-docs/docs.git
+          git fetch -q up main
+          pipx install pre-commit
+          sudo apt-get install -y -q webp >/dev/null
+          mapfile -t F < <(git diff --name-only up/main...HEAD | grep -vE '^(\.site-check|\.github)/')
+          printf '%s\n' "${F[@]}"
+          ./scripts/agent-doc-lint.sh "${F[@]}"
+          ./scripts/agent-doc-drift-guard.sh
+          ./scripts/agent-doc-translation-guard.sh
+          python3 scripts/generate-agent-product-index.py --check
+          rc=0
+          export PRE_COMMIT_FROM_REF=$(git merge-base up/main HEAD) PRE_COMMIT_TO_REF=HEAD; for s in pre-commit pre-push; do pre-commit run --show-diff-on-failure --hook-stage $s --files "${F[@]}" || rc=1; done
+          pre-commit run check-external-links --hook-stage manual --files "${F[@]}" || rc=1
+          git diff > /tmp/format.patch
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: format, path: /tmp/format.patch }
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - name: assemble
+        run: |
+          mkdir /tmp/site && cp -r .site-check/. /tmp/site/ && cp -r docs i18n static /tmp/site/
+          cd /tmp/site
+          python3 - <<'P'
+          import re,glob,json,os
+          names=set();mods={}
+          for f in glob.glob('docs/**/*.md*',recursive=True)+glob.glob('i18n/**/*.md*',recursive=True):
+              s=open(f).read()
+              names|=set(re.findall(r'<([A-Z]\w*)',s))
+              for a,m in re.findall(r'^import\s+(.+?)\s+from\s+["\'](@site/src/[^"\']+)["\']',s,re.M):
+                  mods.setdefault(m,set()).add(a)
+          json.dump(sorted(names-{'Tabs','TabItem','DocCardList'}),open('src/stubs.json','w'))
+          for m,a in mods.items():
+              p=m.replace('@site/','')
+              if not p.endswith(('.js','.jsx','.tsx')): p+='.js'
+              os.makedirs(os.path.dirname(p),exist_ok=True)
+              out='import React from "react";\nconst S=(p)=><div>{typeof p.children==="function"?null:p.children}</div>;\nexport default S;\n'
+              for x in {y.strip().split(' as ')[0] for z in a if '{' in z for y in z.strip('{} ').split(',')}-{''}: out+=f'export const {x}=S;\n'
+              open(p,'w').write(out)
+          print({k:list(v) for k,v in mods.items()})
+          P
+          npm install --no-audit --no-fund
+      - name: build
+        run: |
+          cd /tmp/site
+          NODE_OPTIONS=--max-old-space-size=12288 npx docusaurus build 2>&1 | tee /tmp/build.log
+          test ${PIPESTATUS[0]} -eq 0
+      - name: pages and pictures
+        run: |
+          cd /tmp/site
+          sudo apt-get install -y -q fonts-noto-cjk >/dev/null; mkdir -p /tmp/out; cp /tmp/build.log /tmp/out/
+          (npx docusaurus serve --port 3111 --no-open >/dev/null 2>&1 &) ; sleep 8
+          for l in "" en/; do for b in rock5a rock5b rock5itx; do
+            n=$(echo "$l$b" | tr / -)
+            curl -sL "http://localhost:3111/${l}rock5/$b/other-os/windows" > /tmp/out/$n.html
+            google-chrome --headless=new --no-sandbox --hide-scrollbars --window-size=1400,7600 --virtual-time-budget=15000 --screenshot=/tmp/out/$n.png "http://localhost:3111/${l}rock5/$b/other-os/windows" >/dev/null 2>&1
+          done; done
+          google-chrome --headless=new --no-sandbox --window-size=420,5200 --virtual-time-budget=15000 --screenshot=/tmp/out/mobile.png "http://localhost:3111/rock5/rock5b/other-os/windows" >/dev/null 2>&1
+          ls -la /tmp/out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: out, path: /tmp/out }
